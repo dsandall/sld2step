@@ -238,7 +238,7 @@ class AssemblyBuilder:
         self._part_labels[key] = label
         return label
 
-    CACHE_VERSION = "3"     # bump when conversion output or the cache layout changes
+    CACHE_VERSION = "4"     # bump when conversion output or the cache layout changes
 
     def _cache_key(self, path: Path, ids):
         """(full key, entry path without extension) or None without --cache.

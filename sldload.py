@@ -4,6 +4,24 @@ Uses sldprt2xt for container/carve/decode.  Native parts keep their bodies in
 Contents/Config-N-Partition; imported (vendor) parts keep an empty partition and
 the bodies live as separate transmits in Config-N-FeatureBodies/LocalBodies.
 
+A part can have both: a native body in the partition plus imported bodies that
+no later feature touched (a box machined in SolidWorks, with its imported
+gasket, latches and inserts).  Those imported bodies are stored only in
+LocalBodies, which also keeps the import-time copy of every imported body,
+including ones a later feature modified (their result is in the partition),
+combined, deleted or hid.  ``imported_extras`` picks the live, shown ones:
+
+- ``BODY_IN_LIGHTWEIGHT_PERM`` (a Parasolid body attribute SolidWorks writes)
+  is 1 on every final body of every part seen (partition bodies and the
+  LocalBodies bodies of imported parts) and 0 on import-time copies that a
+  later feature consumed or that were deleted.  Only 1 is taken.
+- Each LocalBodies record starts with the body's name (an MFC string,
+  ``FF FE FF <len> <UTF-16>``).  ``Contents/DisplayLists`` (the tessellation
+  of the saved configuration) names the bodies shown; when it names any body
+  of a LocalBodies stream, records it does not name are hidden and skipped.
+- A body whose ``ATOM_ID_2001`` is already in the partition, or a transmit
+  already taken, is not taken twice.
+
 Configurations: a part file stores geometry for the configuration active when
 it was saved (sometimes one or two more, e.g. a sheet-metal flat pattern).  The
 id -> name map lives in ``swXmlContents/Features`` (``Features__ZLB``, zlib, in
@@ -120,26 +138,116 @@ def load_all(path):
                 if any(n.name == "BODY" for n in nodes):
                     out.append((stream, t, nodes))
     if out:
-        return configs, out
+        return configs, out + imported_extras(c, out)
     seen = set()
     for b in c.blobs:
         if not b.name.endswith("FeatureBodies/LocalBodies"):
             continue
-        for r in carve(b.data, scan_bare=False):
-            if not r.data.startswith(BINARY_MAGIC):
-                continue
-            h = hashlib.sha1(r.data).hexdigest()
-            if h in seen:
-                continue
-            seen.add(h)
-            try:
-                t = read_binary_transmit(r.data)
-            except TransmitError:
-                continue
-            nodes = _decode_transmit(t)
-            if any(n.name == "BODY" for n in nodes):
-                out.append((f"{b.name}@{r.offset}", t, nodes))
+        for stream, t, nodes, _name in _local_bodies(b, seen):
+            out.append((stream, t, nodes))
     return configs, out
+
+
+_MFC_STR = re.compile(rb"\xff\xfe\xff(.)", re.S)
+_NAME_GAP = 64     # bytes between a LocalBodies record name and its transmit (14 and 22 seen)
+
+
+def mfc_strings(data: bytes) -> list[tuple[int, str]]:
+    """(offset, text) of every short MFC CString (``FF FE FF <len> <UTF-16>``)."""
+    out = []
+    for m in _MFC_STR.finditer(data):
+        n = m.group(1)[0]
+        raw = data[m.end():m.end() + 2 * n]
+        if n and len(raw) == 2 * n:
+            try:
+                out.append((m.start(), raw.decode("utf-16-le")))
+            except UnicodeDecodeError:
+                pass
+    return out
+
+
+def _local_bodies(blob, seen: set):
+    """[(stream, transmit, nodes, record name)] of one LocalBodies stream;
+    ``seen`` (transmit hashes) drops repeats."""
+    names = mfc_strings(blob.data)
+    out = []
+    prev = 0
+    for r in carve(blob.data, scan_bare=False):
+        if not r.data.startswith(BINARY_MAGIC):
+            continue
+        # the record's name: a string ending just before the transmit (carved
+        # sections are compressed in the stream, so offsets are stream offsets)
+        name = next((s for o, s in reversed(names)
+                     if prev <= o and 0 <= r.offset - (o + 4 + 2 * len(s)) <= _NAME_GAP), None)
+        prev = r.offset
+        h = hashlib.sha1(r.data).hexdigest()
+        if h in seen:
+            continue
+        seen.add(h)
+        try:
+            t = read_binary_transmit(r.data)
+        except TransmitError:
+            continue
+        nodes = _decode_transmit(t)
+        if any(n.name == "BODY" for n in nodes):
+            out.append((f"{blob.name}@{r.offset}", t, nodes, name))
+    return out
+
+
+def body_attributes(nodes) -> list[dict]:
+    """Per BODY node: {attribute definition name: value} (a single value
+    unwrapped, else the list)."""
+    by = {n.index: n for n in nodes}
+    defs = {}
+    for n in nodes:
+        if n.name == "ATTRIB_DEF":
+            idn = by.get(n.values.get("identifier"))
+            if idn is not None and isinstance(idn.values.get("string"), list):
+                defs[n.index] = bytes(idn.values["string"]).decode("latin1")
+    per = {n.index: {} for n in nodes if n.name == "BODY"}
+    for n in nodes:
+        if n.name != "ATTRIBUTE":
+            continue
+        a = per.get(n.values.get("owner"))
+        if a is None:
+            continue
+        f = n.values.get("fields")
+        f = f if isinstance(f, list) else [f]
+        vals = [by[x].values.get("values") for x in f if x in by]
+        a[defs.get(n.values.get("definition"), "?")] = vals[0] if len(vals) == 1 else vals
+    return list(per.values())
+
+
+def _flag(a: dict, key: str):
+    v = a.get(key)
+    return v[0] if isinstance(v, list) and len(v) == 1 else v
+
+
+def imported_extras(c, partition) -> list:
+    """Imported bodies of a part whose partition is not empty: the live, shown
+    LocalBodies bodies of the configurations stored in ``partition`` that are
+    not already there (module docstring)."""
+    ids = {config_of_stream(s) for s, _, _ in partition}
+    atoms = {_flag(a, "ATOM_ID_2001") for _, _, nodes in partition for a in body_attributes(nodes)} - {None}
+    seen = {hashlib.sha1(t.data).hexdigest() for _, t, _ in partition if getattr(t, "data", None) is not None}
+    blobs = {b.name: b.data for b in c.blobs}
+    shown = {s for _, s in mfc_strings(blobs.get("Contents/DisplayLists", b""))}
+    out = []
+    for b in c.blobs:
+        if not b.name.endswith("FeatureBodies/LocalBodies") or config_of_stream(b.name) not in ids:
+            continue
+        recs = _local_bodies(b, seen)
+        filter_shown = any(name in shown for *_, name in recs)
+        for stream, t, nodes, name in recs:
+            attrs = body_attributes(nodes)
+            if not attrs or any(_flag(a, "BODY_IN_LIGHTWEIGHT_PERM") != 1 for a in attrs):
+                continue    # consumed, deleted, or no flag: not a final body
+            if any(_flag(a, "ATOM_ID_2001") in atoms for a in attrs):
+                continue    # already in the partition
+            if filter_shown and name not in shown:
+                continue    # hidden in the saved configuration
+            out.append((stream, t, nodes))
+    return out
 
 
 def stored_config_ids(transmits) -> list[str]:
