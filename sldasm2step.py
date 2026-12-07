@@ -230,33 +230,57 @@ class AssemblyBuilder:
         self._part_labels[key] = label
         return label
 
-    CACHE_VERSION = "2"     # bump when conversion output changes
+    CACHE_VERSION = "3"     # bump when conversion output or the cache layout changes
 
     def _cache_key(self, path: Path, ids):
+        """(full key, entry path without extension) or None without --cache.
+
+        The entry name keeps the whole file name (``path.name``, dots and
+        extension included) and appends the hash of the full key; the extension
+        is appended as a string, never through ``Path.with_suffix``, which would
+        cut a name like ``A 1.00-2.SLDPRT-<hash>`` at its last dot and let
+        ``A 1.00-2`` and ``A 1.00`` share one entry.  The full key is also
+        stored in the entry and checked on read, so two files can never share
+        an entry, not even on a hash collision."""
         if self.cache is None:
             return None
         st = path.stat()
-        h = hashlib.sha1(f"{self.CACHE_VERSION}|{path.resolve()}|{st.st_size}|{st.st_mtime_ns}|{','.join(ids)}"
-                         .encode()).hexdigest()[:16]
-        return self.cache / f"{path.stem}-{h}"
+        full = f"{self.CACHE_VERSION}|{path.resolve()}|{st.st_size}|{st.st_mtime_ns}|{','.join(ids)}"
+        h = hashlib.sha1(full.encode()).hexdigest()[:16]
+        return full, self.cache / f"{path.name}-{h}"
+
+    @staticmethod
+    def _entry(k, ext: str) -> Path:
+        return k[1].with_name(k[1].name + ext)
 
     def _cached(self, path: Path, ids):
         k = self._cache_key(path, ids)
-        if k is None or not k.with_suffix(".brep").exists():
+        if k is None:
+            return None
+        brep, meta = self._entry(k, ".brep"), self._entry(k, ".json")
+        if not brep.exists() or not meta.exists():
+            return None
+        try:
+            info = json.loads(meta.read_text())
+        except ValueError:
+            return None
+        if info.get("key") != k[0]:
             return None
         shape = TopoDS_Shape()
-        if not BRepTools.Read_s(shape, str(k.with_suffix(".brep")), BRep_Builder()):
+        if not BRepTools.Read_s(shape, str(brep), BRep_Builder()):
             return None
-        self.rep.parts_failed += json.loads(k.with_suffix(".json").read_text())["failed"]
+        self.rep.parts_failed += info["failed"]
         return shape
 
     def _store(self, path: Path, ids, shape, failed: list):
         k = self._cache_key(path, ids)
         if k is None:
             return
-        k.parent.mkdir(parents=True, exist_ok=True)
-        k.with_suffix(".json").write_text(json.dumps({"file": path.name, "configs": list(ids), "failed": failed}))
-        BRepTools.Write_s(shape, str(k.with_suffix(".brep")))
+        k[1].parent.mkdir(parents=True, exist_ok=True)
+        BRepTools.Write_s(shape, str(self._entry(k, ".brep")))
+        # written last: an entry without its key is never read back
+        self._entry(k, ".json").write_text(json.dumps(
+            {"key": k[0], "file": path.name, "configs": list(ids), "failed": failed}))
 
     def fastener_label(self, ref: Ref, stem: str):
         """--fasteners: a known fastener family (fasteners.py) is generated from
