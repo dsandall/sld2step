@@ -118,27 +118,35 @@ def read_tree(path: Path, config: str | None = None) -> list[Ref]:
 
 
 class Resolver:
-    """Map the Windows paths stored in the assembly to files of the Pack and Go."""
+    """Map the Windows paths stored in the assembly to files of the Pack and Go.
+
+    Files are keyed by (stem, extension): a part and an assembly may share a
+    stem (``X.SLDPRT`` next to ``X.SLDASM``), and a reference resolves to the
+    kind of document it points at (``swDocType``)."""
+
+    EXT = {"PART": ".SLDPRT", "ASSEMBLY": ".SLDASM"}
 
     def __init__(self, roots: list[Path]):
-        self.files: dict[str, Path] = {}
+        self.files: dict[tuple[str, str], Path] = {}
         for root in roots:
             # case-insensitive: vendor files in a Pack and Go are often .sldprt
-            for f in glob.glob(str(root / "**" / "*.[Ss][Ll][Dd]*"), recursive=True):
+            for f in sorted(glob.glob(str(root / "**" / "*.[Ss][Ll][Dd]*"), recursive=True)):
                 p = Path(f)
                 if p.suffix.upper() in (".SLDPRT", ".SLDASM"):
-                    self.files.setdefault(p.stem.upper(), p)
-        self.suffixes = sorted({k.rsplit("_", 1)[1] for k in self.files if "_" in k and k.rsplit("_", 1)[1].isdigit()})
+                    self.files.setdefault((p.stem.upper(), p.suffix.upper()), p)
+        self.suffixes = sorted({k.rsplit("_", 1)[1] for k, _ in self.files
+                                if "_" in k and k.rsplit("_", 1)[1].isdigit()})
 
     def resolve(self, winpath: str, doctype: str) -> Path | None:
-        n = PureWindowsPath(winpath).stem.upper()
-        ext = ".SLDPRT" if doctype == "PART" else ".SLDASM"
+        wp = PureWindowsPath(winpath)
+        n = wp.stem.upper()
+        ext = self.EXT.get(doctype) or wp.suffix.upper()
         for cand in [n + "_" + sfx for sfx in self.suffixes] + [n]:
-            p = self.files.get(cand)
-            if p is not None and p.suffix.upper() == ext:
+            p = self.files.get((cand, ext))
+            if p is not None:
                 return p
-        for k, p in self.files.items():
-            if k.startswith(n + "_") and p.suffix.upper() == ext:
+        for (k, e), p in self.files.items():
+            if e == ext and k.startswith(n + "_"):
                 return p
         return None
 
