@@ -129,9 +129,10 @@ class Resolver:
     def __init__(self, roots: list[Path]):
         self.files: dict[tuple[str, str], Path] = {}
         for root in roots:
-            # case-insensitive: vendor files in a Pack and Go are often .sldprt
-            for f in sorted(glob.glob(str(root / "**" / "*.[Ss][Ll][Dd]*"), recursive=True)):
-                p = Path(f)
+            # Keep literal folder names such as "Rev [A]" out of the glob pattern.
+            # Vendor files in a Pack and Go are often .sldprt.
+            for f in sorted(glob.glob("**/*.[Ss][Ll][Dd]*", root_dir=root, recursive=True)):
+                p = root / f
                 if p.suffix.upper() in (".SLDPRT", ".SLDASM"):
                     self.files.setdefault((p.stem.upper(), p.suffix.upper()), p)
         self.suffixes = sorted({k.rsplit("_", 1)[1] for k, _ in self.files
