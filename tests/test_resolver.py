@@ -49,6 +49,15 @@ def test_wrong_kind_is_unresolved():
         assert r.resolve(r"C:\cad\X.SLDASM", "ASSEMBLY") is None
 
 
+def test_brackets_in_root_are_literal():
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        make(d, ["Rev [A]/sub/X.sldprt", "Rev A/X.SLDPRT"])
+        root = d / "Rev [A]"
+        r = S.Resolver([root])
+        assert r.resolve(r"C:\cad\X.SLDPRT", "PART") == root / "sub/X.sldprt"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
